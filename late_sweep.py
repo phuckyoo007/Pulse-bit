@@ -1,0 +1,358 @@
+"""
+late_sweep.py — Pulse "last 3 minutes" consensus strategy for Kalshi 15-min crypto markets.
+
+RULE
+  In the final LATE_WINDOW_SEC (default 180s) of each 15-minute window:
+    1. Look at every coin (BTC, ETH, SOL, XRP by default).
+    2. Work out which side each coin's market favors (YES if yes_ask > no_ask, else NO).
+    3. ONLY if ALL coins favor the SAME side:
+         buy that side on every coin whose ask is >= MIN_PRICE (82c)
+         and <= MAX_PRICE (95c).
+    4. Never buy the same market twice.
+
+RUN
+  python late_sweep.py            # live (uses your real key)
+  DRY_RUN=1 python late_sweep.py  # logs what it WOULD buy, places nothing
+
+ENV (all optional except the key)
+  KALSHI_API_KEY_ID         your key id (same one Pulse uses)
+  KALSHI_PRIVATE_KEY_PATH   default: kalshi_private_key.pem
+  KALSHI_BASE_URL           default: https://api.elections.kalshi.com/trade-api/v2
+  SWEEP_SERIES              default: KXBTC15M,KXETH15M,KXSOL15M,KXXRP15M
+  MIN_PRICE                 default: 82   (cents)
+  MAX_PRICE                 default: 95   (cents)
+  LATE_WINDOW_SEC           default: 180
+  CONTRACTS_PER_COIN        default: 2
+  MAX_SPEND_PER_WINDOW      default: 400  (cents = $4.00 cap per 15-min window)
+  POLL_SEC                  default: 5
+  DRY_RUN                   default: 0
+
+REVERSAL / FLIP (on by default)
+  After we buy the favored side, watch its bid. If it drops REVERSAL_DROP cents
+  from its peak, buy the cheap opposite side (only if <= REVERSAL_MAX_PRICE),
+  then sell that cheap side when its bid hits REVERSAL_TAKE_PROFIT x entry.
+  REVERSAL_ON               default: 1
+  REVERSAL_DROP             default: 6    (cents off the peak)
+  REVERSAL_MAX_PRICE        default: 25   (cents)
+  REVERSAL_TAKE_PROFIT      default: 2.0  (2.0 = double)
+  REVERSAL_ANY              default: 0    (1 = also flip coins we didn't buy)
+"""
+
+import base64
+import json
+import os
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+
+import requests
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+
+# ---------------- config ----------------
+BASE_URL = os.getenv("KALSHI_BASE_URL", "https://api.elections.kalshi.com/trade-api/v2").rstrip("/")
+API_PATH_PREFIX = "/trade-api/v2"
+KEY_ID = os.getenv("KALSHI_API_KEY_ID", "")
+KEY_PATH = os.getenv("KALSHI_PRIVATE_KEY_PATH", "kalshi_private_key.pem")
+SERIES = [s.strip() for s in os.getenv("SWEEP_SERIES", "KXBTC15M,KXETH15M,KXSOL15M,KXXRP15M").split(",") if s.strip()]
+MIN_PRICE = int(os.getenv("MIN_PRICE", "82"))
+MAX_PRICE = int(os.getenv("MAX_PRICE", "95"))
+LATE_WINDOW_SEC = int(os.getenv("LATE_WINDOW_SEC", "180"))
+CONTRACTS_PER_COIN = int(os.getenv("CONTRACTS_PER_COIN", "2"))
+MAX_SPEND_PER_WINDOW = int(os.getenv("MAX_SPEND_PER_WINDOW", "400"))
+POLL_SEC = float(os.getenv("POLL_SEC", "5"))
+DRY_RUN = os.getenv("DRY_RUN", "0").lower() in ("1", "true", "yes")
+STATE_FILE = os.getenv("SWEEP_STATE_FILE", "late_sweep_state.json")
+
+# --- reversal / flip settings ---
+REVERSAL_ON = os.getenv("REVERSAL_ON", "1").lower() in ("1", "true", "yes")
+REVERSAL_DROP = int(os.getenv("REVERSAL_DROP", "6"))          # favored bid falls this many cents from its peak
+REVERSAL_MAX_PRICE = int(os.getenv("REVERSAL_MAX_PRICE", "25"))  # never pay more than this for the flip side
+REVERSAL_TAKE_PROFIT = float(os.getenv("REVERSAL_TAKE_PROFIT", "2.0"))  # sell flip when bid >= entry * this
+REVERSAL_ANY = os.getenv("REVERSAL_ANY", "0").lower() in ("1", "true", "yes")  # also flip markets we don't hold
+
+
+def log(msg):
+    ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+    print(f"[late_sweep {ts}Z] {msg}", flush=True)
+
+
+# ---------------- auth ----------------
+def _load_key():
+    with open(KEY_PATH, "rb") as f:
+        return serialization.load_pem_private_key(f.read(), password=None)
+
+
+PRIVATE_KEY = None
+
+
+def _headers(method, path):
+    ts = str(int(time.time() * 1000))
+    msg = (ts + method.upper() + API_PATH_PREFIX + path.split("?")[0]).encode()
+    sig = PRIVATE_KEY.sign(
+        msg,
+        padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.DIGEST_LENGTH),
+        hashes.SHA256(),
+    )
+    return {
+        "KALSHI-ACCESS-KEY": KEY_ID,
+        "KALSHI-ACCESS-SIGNATURE": base64.b64encode(sig).decode(),
+        "KALSHI-ACCESS-TIMESTAMP": ts,
+        "Content-Type": "application/json",
+    }
+
+
+def api(method, path, params=None, body=None):
+    r = requests.request(
+        method, BASE_URL + path, headers=_headers(method, path),
+        params=params, data=json.dumps(body) if body else None, timeout=10,
+    )
+    if r.status_code >= 400:
+        raise RuntimeError(f"{method} {path} -> {r.status_code}: {r.text[:300]}")
+    return r.json() if r.text else {}
+
+
+# ---------------- state (atomic, survives restarts) ----------------
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {"bought": [], "spend": {}}
+
+
+def save_state(state):
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, STATE_FILE)
+
+
+# ---------------- market helpers ----------------
+def _cents(m, field):
+    """Kalshi returns either int cents (yes_ask) or dollar strings (yes_ask_dollars)."""
+    v = m.get(field)
+    if isinstance(v, (int, float)) and v > 0:
+        return int(round(v))
+    d = m.get(field + "_dollars")
+    if d not in (None, ""):
+        try:
+            return int(round(float(d) * 100))
+        except ValueError:
+            pass
+    return None
+
+
+def _close_ts(m):
+    ct = m.get("close_time") or m.get("expiration_time")
+    return datetime.fromisoformat(ct.replace("Z", "+00:00")).timestamp()
+
+
+def current_market(series):
+    """The open market in this series that closes soonest."""
+    data = api("GET", "/markets", params={"series_ticker": series, "status": "open", "limit": 20})
+    mkts = [m for m in data.get("markets", []) if m.get("close_time")]
+    if not mkts:
+        return None
+    now = time.time()
+    mkts = [m for m in mkts if _close_ts(m) > now]
+    return min(mkts, key=_close_ts) if mkts else None
+
+
+def favored(m):
+    """Return (side, ask_cents) for the side the market favors, or (None, None)."""
+    ya, na = _cents(m, "yes_ask"), _cents(m, "no_ask")
+    if ya is None and na is None:
+        return None, None
+    if na is None or (ya is not None and ya >= na):
+        return "yes", ya
+    return "no", na
+
+
+def place_buy(ticker, side, price, count):
+    body = {
+        "ticker": ticker,
+        "action": "buy",
+        "side": side,
+        "count": count,
+        "type": "limit",
+        "client_order_id": str(uuid.uuid4()),
+        f"{side}_price": price,
+    }
+    if DRY_RUN:
+        log(f"DRY RUN would buy {count}x {ticker} {side.upper()} @ {price}c")
+        return True
+    resp = api("POST", "/portfolio/orders", body=body)
+    o = resp.get("order", {})
+    log(f"ORDER {ticker} {side.upper()} {count}x @ {price}c -> status={o.get('status')} id={o.get('order_id')}")
+    return True
+
+
+def place_sell(ticker, side, price, count):
+    body = {
+        "ticker": ticker,
+        "action": "sell",
+        "side": side,
+        "count": count,
+        "type": "limit",
+        "client_order_id": str(uuid.uuid4()),
+        f"{side}_price": price,
+    }
+    if DRY_RUN:
+        log(f"DRY RUN would SELL {count}x {ticker} {side.upper()} @ {price}c")
+        return True
+    resp = api("POST", "/portfolio/orders", body=body)
+    o = resp.get("order", {})
+    log(f"SELL {ticker} {side.upper()} {count}x @ {price}c -> status={o.get('status')} id={o.get('order_id')}")
+    return True
+
+
+def _other(side):
+    return "no" if side == "yes" else "yes"
+
+
+def manage_reversals(snaps, state):
+    """
+    Watch the favored side's BID. If it drops REVERSAL_DROP cents from its peak,
+    buy the opposite (cheap) side. Then sell that cheap side once its bid
+    reaches REVERSAL_TAKE_PROFIT x what we paid (default: double).
+    """
+    if not REVERSAL_ON:
+        return
+    rev = state.setdefault("rev", {})
+    for m in snaps:
+        t = m["ticker"]
+        r = rev.get(t)
+        held = state.get("entries", {}).get(t)
+
+        if r is None:
+            side, ask = favored(m)
+            if side is None:
+                continue
+            if not held and not REVERSAL_ANY:
+                continue
+            fav_side = held["side"] if held else side
+            # start the peak at what we paid, so a drop right after entry still counts
+            r = rev[t] = {"fav": fav_side, "peak": held["price"] if held else 0, "flip": None}
+
+        fav, flip_side = r["fav"], _other(r["fav"])
+        fav_bid = _cents(m, f"{fav}_bid") or 0
+        flip_ask = _cents(m, f"{flip_side}_ask")
+        flip_bid = _cents(m, f"{flip_side}_bid") or 0
+        r["peak"] = max(r["peak"], fav_bid)
+
+        # 1) take profit on an open flip
+        f = r["flip"]
+        if f and not f.get("sold"):
+            target = int(f["price"] * REVERSAL_TAKE_PROFIT + 0.999)
+            if flip_bid >= target:
+                try:
+                    place_sell(t, flip_side, flip_bid, f["count"])
+                    f["sold"] = flip_bid
+                    log(f"{t}: FLIP closed {f['price']}c -> {flip_bid}c")
+                except Exception as e:
+                    log(f"{t}: flip sell failed {e}")
+            continue
+
+        # 2) open a flip when the favored side starts falling
+        if f is None and r["peak"] and r["peak"] - fav_bid >= REVERSAL_DROP:
+            if flip_ask is None or flip_ask > REVERSAL_MAX_PRICE:
+                log(f"{t}: {fav.upper()} fell {r['peak']}->{fav_bid}c but {flip_side.upper()} ask {flip_ask}c > cap, skip")
+                r["flip"] = {"skipped": True}
+                continue
+            count = held["count"] if held else CONTRACTS_PER_COIN
+            try:
+                place_buy(t, flip_side, flip_ask, count)
+                r["flip"] = {"price": flip_ask, "count": count}
+                log(f"{t}: {fav.upper()} fell {r['peak']}->{fav_bid}c, FLIP bought {flip_side.upper()} @ {flip_ask}c "
+                    f"(sell target {int(flip_ask * REVERSAL_TAKE_PROFIT + 0.999)}c)")
+            except Exception as e:
+                log(f"{t}: flip buy failed {e}")
+
+    # trim old entries
+    if len(rev) > 100:
+        for k in list(rev)[:-100]:
+            rev.pop(k, None)
+    save_state(state)
+
+
+# ---------------- main loop ----------------
+def tick(state):
+    snaps = []
+    for s in SERIES:
+        try:
+            m = current_market(s)
+        except Exception as e:
+            log(f"{s}: fetch error {e}")
+            return
+        if not m:
+            log(f"{s}: no open market")
+            return
+        snaps.append(m)
+
+    secs_left = min(_close_ts(m) for m in snaps) - time.time()
+    if secs_left > LATE_WINDOW_SEC or secs_left <= 3:
+        return
+
+    manage_reversals(snaps, state)
+
+    sides = {}
+    for m in snaps:
+        side, ask = favored(m)
+        sides[m["ticker"]] = (side, ask)
+
+    summary = ", ".join(f"{t.split('-')[0]}:{s}@{a}" for t, (s, a) in sides.items())
+    unique = {s for s, _ in sides.values()}
+    if None in unique or len(unique) != 1:
+        log(f"{int(secs_left)}s left | split/no quote -> skip | {summary}")
+        return
+
+    side = unique.pop()
+    window = str(int(min(_close_ts(m) for m in snaps)))
+    spent = state["spend"].get(window, 0)
+    log(f"{int(secs_left)}s left | ALL {side.upper()} | {summary}")
+
+    for ticker, (_, ask) in sides.items():
+        if ticker in state["bought"]:
+            continue
+        if ask is None or ask < MIN_PRICE or ask > MAX_PRICE:
+            continue
+        cost = ask * CONTRACTS_PER_COIN
+        if spent + cost > MAX_SPEND_PER_WINDOW:
+            log(f"{ticker}: window spend cap {MAX_SPEND_PER_WINDOW}c reached, skip")
+            continue
+        try:
+            place_buy(ticker, side, ask, CONTRACTS_PER_COIN)
+        except Exception as e:
+            log(f"{ticker}: order failed {e}")
+            continue
+        state["bought"].append(ticker)
+        state.setdefault("entries", {})[ticker] = {"side": side, "price": ask, "count": CONTRACTS_PER_COIN}
+        if len(state["entries"]) > 100:
+            state["entries"] = dict(list(state["entries"].items())[-100:])
+        spent += cost
+        state["spend"][window] = spent
+        state["bought"] = state["bought"][-200:]
+        state["spend"] = dict(list(state["spend"].items())[-50:])
+        save_state(state)
+
+
+def main():
+    global PRIVATE_KEY
+    if not KEY_ID:
+        sys.exit("KALSHI_API_KEY_ID is not set")
+    PRIVATE_KEY = _load_key()
+    log(f"start | series={SERIES} | {MIN_PRICE}-{MAX_PRICE}c | last {LATE_WINDOW_SEC}s | "
+        f"{CONTRACTS_PER_COIN}/coin | cap {MAX_SPEND_PER_WINDOW}c/window | dry_run={DRY_RUN}")
+    state = load_state()
+    while True:
+        try:
+            tick(state)
+        except Exception as e:
+            log(f"tick error: {e}")
+        time.sleep(POLL_SEC)
+
+
+if __name__ == "__main__":
+    main()
