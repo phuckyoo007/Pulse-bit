@@ -133,18 +133,33 @@ def save_state(state):
 
 
 # ---------------- market helpers ----------------
-def _cents(m, field):
-    """Kalshi returns either int cents (yes_ask) or dollar strings (yes_ask_dollars)."""
-    v = m.get(field)
-    if isinstance(v, (int, float)) and v > 0:
-        return int(round(v))
+def _yes_cents(m, field):
+    """yes_ask / yes_bid in cents, from Kalshi's *_dollars fields (the ones Pulse uses; the old int fields are stale)."""
     d = m.get(field + "_dollars")
     if d not in (None, ""):
         try:
             return int(round(float(d) * 100))
         except ValueError:
-            pass
+            return None
     return None
+
+
+def _cents(m, field):
+    """Price in cents for yes_ask, yes_bid, no_ask, no_bid. Kalshi only quotes YES, so NO is derived:
+    no_ask = 100 - yes_bid, no_bid = 100 - yes_ask."""
+    if field in ("yes_ask", "yes_bid"):
+        v = _yes_cents(m, field)
+    elif field == "no_ask":
+        yb = _yes_cents(m, "yes_bid")
+        v = None if yb is None else 100 - yb
+    elif field == "no_bid":
+        ya = _yes_cents(m, "yes_ask")
+        v = None if ya is None else 100 - ya
+    else:
+        return None
+    if v is None or v <= 0 or v >= 100:
+        return None   # 0 or 100 = no one quoting that side
+    return v
 
 
 def _close_ts(m):
@@ -177,50 +192,57 @@ def current_market(series):
 
 def favored(m):
     """Return (side, ask_cents) for the side the market favors, or (None, None)."""
-    ya, na = _cents(m, "yes_ask"), _cents(m, "no_ask")
-    if ya is None and na is None:
+    ya, yb = _yes_cents(m, "yes_ask"), _yes_cents(m, "yes_bid")
+    quotes = [q for q in (ya, yb) if q is not None and 0 < q < 100]
+    if not quotes:
         return None, None
-    if na is None or (ya is not None and ya >= na):
-        return "yes", ya
-    return "no", na
+    mid = sum(quotes) / len(quotes)
+    side = "yes" if mid >= 50 else "no"
+    return side, _cents(m, f"{side}_ask")   # None if nobody is selling that side (e.g. pinned at 100c)
+
+
+def _v2_order(ticker, action, side, price, count):
+    """Kalshi V2 order (same endpoint/body Pulse uses). Prices are always in YES terms:
+       buy YES @p  -> bid @p        sell YES @p -> ask @p
+       buy NO  @p  -> ask @(100-p)  sell NO  @p -> bid @(100-p)
+    Immediate-or-cancel: fills now or not at all. Returns contracts filled (0 if none)."""
+    yes_price = price if side == "yes" else 100 - price
+    v2_side = "bid" if (action == "buy") == (side == "yes") else "ask"
+    body = {
+        "ticker": ticker,
+        "client_order_id": f"sweep-{uuid.uuid4()}",
+        "side": v2_side,
+        "count": str(count),
+        "price": f"{yes_price / 100:.2f}",
+        "time_in_force": "immediate_or_cancel",
+        "self_trade_prevention_type": "taker_at_cross",
+    }
+    if DRY_RUN:
+        log(f"DRY RUN would {action.upper()} {count}x {ticker} {side.upper()} @ {price}c")
+        return count
+    resp = api("POST", "/portfolio/events/orders", body=body)
+    o = resp.get("order", resp) or {}
+    status = str(o.get("status", "")).lower()
+    filled = None
+    for k in ("fill_count_fp", "fill_count", "filled_count"):
+        if o.get(k) not in (None, ""):
+            try:
+                filled = float(o[k]); break
+            except (TypeError, ValueError):
+                pass
+    if filled is None:
+        filled = float(count) if status in ("filled", "executed") else 0.0
+    log(f"{action.upper()} {ticker} {side.upper()} {count}x @ {price}c (v2 {v2_side} @ {yes_price}c) "
+        f"-> status={status or '?'} filled={filled:g}")
+    return filled
 
 
 def place_buy(ticker, side, price, count):
-    body = {
-        "ticker": ticker,
-        "action": "buy",
-        "side": side,
-        "count": count,
-        "type": "limit",
-        "client_order_id": str(uuid.uuid4()),
-        f"{side}_price": price,
-    }
-    if DRY_RUN:
-        log(f"DRY RUN would buy {count}x {ticker} {side.upper()} @ {price}c")
-        return True
-    resp = api("POST", "/portfolio/orders", body=body)
-    o = resp.get("order", {})
-    log(f"ORDER {ticker} {side.upper()} {count}x @ {price}c -> status={o.get('status')} id={o.get('order_id')}")
-    return True
+    return _v2_order(ticker, "buy", side, price, count)
 
 
 def place_sell(ticker, side, price, count):
-    body = {
-        "ticker": ticker,
-        "action": "sell",
-        "side": side,
-        "count": count,
-        "type": "limit",
-        "client_order_id": str(uuid.uuid4()),
-        f"{side}_price": price,
-    }
-    if DRY_RUN:
-        log(f"DRY RUN would SELL {count}x {ticker} {side.upper()} @ {price}c")
-        return True
-    resp = api("POST", "/portfolio/orders", body=body)
-    o = resp.get("order", {})
-    log(f"SELL {ticker} {side.upper()} {count}x @ {price}c -> status={o.get('status')} id={o.get('order_id')}")
-    return True
+    return _v2_order(ticker, "sell", side, price, count)
 
 
 def _other(side):
@@ -244,7 +266,15 @@ def manage_stops(snaps, state):
         stop_at = int(e["price"] * (1 - STOP_LOSS_PCT / 100))
         if bid <= stop_at:
             try:
-                place_sell(t, e["side"], bid, e["count"])
+                got = place_sell(t, e["side"], bid, e["count"])
+                if got <= 0:
+                    continue   # nothing sold this tick -- try again next tick
+                e["count"] = round(e["count"] - got, 2)
+                if e["count"] > 0:
+                    log(f"{t}: stop sold {got:g}, {e['count']:g} left -- will keep selling")
+                    changed = True
+                    continue
+                e["count"] = got
                 e["stopped"] = bid
                 changed = True
                 loss = (e["price"] - bid) * e["count"]
@@ -292,7 +322,12 @@ def manage_reversals(snaps, state):
             target = int(f["price"] * REVERSAL_TAKE_PROFIT + 0.999)
             if flip_bid >= target:
                 try:
-                    place_sell(t, flip_side, flip_bid, f["count"])
+                    got = place_sell(t, flip_side, flip_bid, f["count"])
+                    if got <= 0:
+                        continue
+                    f["count"] = round(f["count"] - got, 2)
+                    if f["count"] > 0:
+                        continue
                     f["sold"] = flip_bid
                     log(f"{t}: FLIP closed {f['price']}c -> {flip_bid}c")
                 except Exception as e:
@@ -307,8 +342,10 @@ def manage_reversals(snaps, state):
                 continue
             count = held["count"] if held else CONTRACTS_PER_COIN
             try:
-                place_buy(t, flip_side, flip_ask, count)
-                r["flip"] = {"price": flip_ask, "count": count}
+                got = place_buy(t, flip_side, flip_ask, count)
+                if got <= 0:
+                    continue   # no fill -- try again next tick
+                r["flip"] = {"price": flip_ask, "count": got}
                 log(f"{t}: {fav.upper()} fell {r['peak']}->{fav_bid}c, FLIP bought {flip_side.upper()} @ {flip_ask}c "
                     f"(sell target {int(flip_ask * REVERSAL_TAKE_PROFIT + 0.999)}c)")
             except Exception as e:
@@ -373,12 +410,15 @@ def tick(state):
                 log(f"{ticker}: window spend cap {MAX_SPEND_PER_WINDOW}c reached, skip")
             continue
         try:
-            place_buy(ticker, side, ask, CONTRACTS_PER_COIN)
+            got = place_buy(ticker, side, ask, CONTRACTS_PER_COIN)
         except Exception as e:
             log(f"{ticker}: order failed {e}")
             continue
+        if got <= 0:
+            continue   # nothing filled at that price -- try again next tick
+        cost = int(ask * got)
         state["bought"].append(ticker)
-        state.setdefault("entries", {})[ticker] = {"side": side, "price": ask, "count": CONTRACTS_PER_COIN}
+        state.setdefault("entries", {})[ticker] = {"side": side, "price": ask, "count": got}
         if len(state["entries"]) > 100:
             state["entries"] = dict(list(state["entries"].items())[-100:])
         spent += cost
