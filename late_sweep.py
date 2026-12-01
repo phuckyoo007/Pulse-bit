@@ -311,13 +311,17 @@ def manage_reversals(snaps, state):
             r = rev[t] = {"fav": fav_side, "peak": held["price"] if held else 0, "flip": None}
 
         fav, flip_side = r["fav"], _other(r["fav"])
-        fav_bid = _cents(m, f"{fav}_bid") or 0
+        fav_bid = _cents(m, f"{fav}_bid")
+        if fav_bid is None:
+            continue   # no quote this tick (e.g. pinned at 100c) -- don't treat it as a crash to 0c
         flip_ask = _cents(m, f"{flip_side}_ask")
         flip_bid = _cents(m, f"{flip_side}_bid") or 0
         r["peak"] = max(r["peak"], fav_bid)
 
         # 1) take profit on an open flip
         f = r["flip"]
+        if f and f.get("skipped"):
+            continue   # already decided not to flip this market
         if f and not f.get("sold"):
             target = int(f["price"] * REVERSAL_TAKE_PROFIT + 0.999)
             if flip_bid >= target:
