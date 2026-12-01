@@ -151,13 +151,25 @@ def _close_ts(m):
 
 def current_market(series):
     """The open market in this series that closes soonest."""
-    data = api("GET", "/markets", params={"series_ticker": series, "status": "open", "limit": 20})
-    mkts = [m for m in data.get("markets", []) if m.get("close_time")]
-    if not mkts:
-        return None
+    # Kalshi's status=open filter returns nothing (same issue Pulse works around since 18 Oct),
+    # so ask by close-time window instead and keep the one running right now.
     now = time.time()
-    mkts = [m for m in mkts if _close_ts(m) > now]
-    return min(mkts, key=_close_ts) if mkts else None
+    data = api("GET", "/markets", params={
+        "series_ticker": series, "limit": 20,
+        "min_close_ts": int(now), "max_close_ts": int(now + 16 * 60),
+    })
+    live = []
+    for m in data.get("markets", []) or []:
+        if str(m.get("status", "")).lower() in ("settled", "finalized", "closed", "determined", "deactivated"):
+            continue
+        try:
+            o = datetime.fromisoformat(m["open_time"].replace("Z", "+00:00")).timestamp()
+            c = _close_ts(m)
+        except Exception:
+            continue
+        if o <= now < c:
+            live.append(m)
+    return min(live, key=_close_ts) if live else None
 
 
 def favored(m):
