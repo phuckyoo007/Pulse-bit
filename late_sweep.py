@@ -7,8 +7,9 @@ RULE
     2. Work out which side each coin's market favors (YES if yes_ask > no_ask, else NO).
     3. ONLY if ALL coins favor the SAME side:
          buy that side on every coin whose ask is >= MIN_PRICE (82c)
-         and <= MAX_PRICE (95c).
+         and <= MAX_PRICE (99c).
     4. Never buy the same market twice.
+    5. Stop-loss: sell a position if its bid falls STOP_LOSS_PCT (8%) below what we paid.
 
 RUN
   python late_sweep.py            # live (uses your real key)
@@ -20,11 +21,12 @@ ENV (all optional except the key)
   KALSHI_BASE_URL           default: https://api.elections.kalshi.com/trade-api/v2
   SWEEP_SERIES              default: KXBTC15M,KXETH15M,KXSOL15M,KXXRP15M
   MIN_PRICE                 default: 82   (cents)
-  MAX_PRICE                 default: 95   (cents)
+  MAX_PRICE                 default: 99   (cents)
+  STOP_LOSS_PCT             default: 8    (sell if bid drops 8% below what we paid; 0 = off)
   LATE_WINDOW_SEC           default: 180
   CONTRACTS_PER_COIN        default: 2
   MAX_SPEND_PER_WINDOW      default: 400  (cents = $4.00 cap per 15-min window)
-  POLL_SEC                  default: 5
+  POLL_SEC                  default: 2
   DRY_RUN                   default: 0
 
 REVERSAL / FLIP (on by default)
@@ -57,11 +59,12 @@ KEY_ID = os.getenv("KALSHI_API_KEY_ID", "")
 KEY_PATH = os.getenv("KALSHI_PRIVATE_KEY_PATH", "kalshi_private_key.pem")
 SERIES = [s.strip() for s in os.getenv("SWEEP_SERIES", "KXBTC15M,KXETH15M,KXSOL15M,KXXRP15M").split(",") if s.strip()]
 MIN_PRICE = int(os.getenv("MIN_PRICE", "82"))
-MAX_PRICE = int(os.getenv("MAX_PRICE", "95"))
+MAX_PRICE = int(os.getenv("MAX_PRICE", "99"))
+STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "8"))   # sell if bid falls this % below what we paid (0 = off)
 LATE_WINDOW_SEC = int(os.getenv("LATE_WINDOW_SEC", "180"))
 CONTRACTS_PER_COIN = int(os.getenv("CONTRACTS_PER_COIN", "2"))
 MAX_SPEND_PER_WINDOW = int(os.getenv("MAX_SPEND_PER_WINDOW", "400"))
-POLL_SEC = float(os.getenv("POLL_SEC", "5"))
+POLL_SEC = float(os.getenv("POLL_SEC", "2"))
 DRY_RUN = os.getenv("DRY_RUN", "0").lower() in ("1", "true", "yes")
 STATE_FILE = os.getenv("SWEEP_STATE_FILE", "late_sweep_state.json")
 
@@ -224,6 +227,35 @@ def _other(side):
     return "no" if side == "yes" else "yes"
 
 
+def manage_stops(snaps, state):
+    """Sell a position once its bid is STOP_LOSS_PCT % below what we paid (e.g. 8% -> paid 88c, sell at <= 80c)."""
+    if STOP_LOSS_PCT <= 0:
+        return
+    entries = state.get("entries", {})
+    changed = False
+    for m in snaps:
+        t = m["ticker"]
+        e = entries.get(t)
+        if not e or e.get("stopped"):
+            continue
+        bid = _cents(m, f"{e['side']}_bid")
+        if not bid:
+            continue
+        stop_at = int(e["price"] * (1 - STOP_LOSS_PCT / 100))
+        if bid <= stop_at:
+            try:
+                place_sell(t, e["side"], bid, e["count"])
+                e["stopped"] = bid
+                changed = True
+                loss = (e["price"] - bid) * e["count"]
+                log(f"{t}: STOP LOSS {e['side'].upper()} paid {e['price']}c, sold {bid}c "
+                    f"(stop {stop_at}c) -> -{loss}c")
+            except Exception as ex:
+                log(f"{t}: stop-loss sell failed {ex}")
+    if changed:
+        save_state(state)
+
+
 def manage_reversals(snaps, state):
     """
     Watch the favored side's BID. If it drops REVERSAL_DROP cents from its peak,
@@ -290,6 +322,9 @@ def manage_reversals(snaps, state):
 
 
 # ---------------- main loop ----------------
+_cap_logged = set()
+
+
 def tick(state):
     snaps = []
     for s in SERIES:
@@ -304,9 +339,10 @@ def tick(state):
         snaps.append(m)
 
     secs_left = min(_close_ts(m) for m in snaps) - time.time()
-    if secs_left > LATE_WINDOW_SEC or secs_left <= 3:
+    if secs_left > LATE_WINDOW_SEC or secs_left < 1:
         return
 
+    manage_stops(snaps, state)
     manage_reversals(snaps, state)
 
     sides = {}
@@ -332,7 +368,9 @@ def tick(state):
             continue
         cost = ask * CONTRACTS_PER_COIN
         if spent + cost > MAX_SPEND_PER_WINDOW:
-            log(f"{ticker}: window spend cap {MAX_SPEND_PER_WINDOW}c reached, skip")
+            if ticker not in _cap_logged:
+                _cap_logged.add(ticker)
+                log(f"{ticker}: window spend cap {MAX_SPEND_PER_WINDOW}c reached, skip")
             continue
         try:
             place_buy(ticker, side, ask, CONTRACTS_PER_COIN)
