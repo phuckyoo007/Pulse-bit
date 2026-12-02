@@ -374,7 +374,7 @@ LINE_STOP_CONFIRM_SECONDS = 0
 PROFIT_LOCK_ENABLED = False
 PULSE_PCT_STOPS_ENABLED = False
 SIGMA_EXIT_MAX_HELD = 0.90
-RED_EXIT_SECONDS = 0          # 26 Oct 19:32 CT (Matthew): no wait -- sell the moment it reads RED 3 (<0.17 sigma)
+RED_EXIT_SECONDS = float(os.getenv("RED_EXIT_SECONDS", "10"))   # 1 Dec 16:21 CT (Matt): sigma must STAY red this many seconds before selling (ignore spikes); set in Railway, 0 = sell instantly
 CRASH_CONFIRM_SECONDS = 0   # 7 Nov 18:50 CT (Matt): no waits -- fast market
 
 
@@ -382,7 +382,15 @@ STEADY_TAKE_PROFIT_PRICE = 0.99   # 2 Nov 15:29 CT (Matt): Steady bets cash in o
 STEADY_MAX_LOSS_DOLLARS = 1.00   # 2 Nov 18:46 CT (Matt): a Steady bet is sold the moment it is down $1.00 (replaces the $2.50 floor)
 MANUAL_MOMENTUM_EXIT = 0.245        # 3 Nov 12:07 CT (Matt): manual bets sell when the momentum meter drops under 25 our way
 MANUAL_TAKE_PROFIT_PCT = 0.33   # 3 Nov 18:59 CT (Matt): manual bets cash out once up 33% of what was paid (after fee, at the sell price) -- e.g. $15 -> $20
-MANUAL_STOP_PCT = 0.93   # 1 Dec 12:40 CT (Matt): manual bets sell once their side is at/under 93% of what was paid (was 0 = off)
+MANUAL_STOP_PCT = 0.85   # 1 Dec 22:46 CT (Matt): manual bets sell once their side is at/under 85% of what was paid (was 93%)
+MANUAL_STOP_HOLD_SECONDS = float(os.getenv("MANUAL_STOP_HOLD_SECONDS", "10"))   # 1 Dec 21:00 CT (Matt): the dip must last this long before the manual stop sells
+# 1 Dec 21:00 CT (Matt: "figure out how the losses happened"). Pulse adopted late-sweep's bets as MANUAL and sold them with
+# the 93% stop at the same moment late-sweep's own stop sold them -> the double sell opened the OPPOSITE side, which Pulse
+# then stopped out again (ETH 8:27 pm: -$0.26, -$0.24, -$0.32). Anything late-sweep placed (client ids "sweep-") is its own.
+SWEEP_ORDER_PREFIX = "sweep-"
+SWEEP_ADOPT_GRACE_SECONDS = 20   # order history can lag a fill -- wait this long before calling a sweep-coin position manual
+_SWEEP_OWNED = set()
+_FIRST_SEEN = {}
 MANUAL_DROP_CENTS = 0.12            # 1 Nov (Matt): manual bets sell when down 12c from what was paid...
 MANUAL_DROP_CONFIRM_SECONDS = 0   # 7 Nov 18:50 CT (Matt): no waits -- fast market
 MANUAL_CRASH_CENTS = 0.20           # ...and immediately when down 20c
@@ -743,6 +751,8 @@ def check_hard_backstop(client: KalshiClient, state: dict) -> list:
                 continue
             if ticker in _permanently_unexitable_tickers or ticker in markets_paper.owned() or ticker in mk_scalp.owned() or ticker in bounce.owned() or ticker in pulse_v2.owned():
                 continue
+            if ticker in _SWEEP_OWNED or (ticker not in state and ticker.split("-")[0] in ("KXBTC15M", "KXETH15M", "KXSOL15M", "KXXRP15M")):
+                continue   # 1 Dec 21:00 CT: late-sweep's (or not-yet-identified) bet -- never emergency-sell it from Pulse
             position_fp = float(p.get("position_fp", p.get("position", 0)) or 0)
             if position_fp == 0:
                 continue
@@ -1072,6 +1082,10 @@ def adopt_manual_positions(client: KalshiClient, state: dict) -> None:
     real_positions = positions_resp.get("market_positions", positions_resp.get("positions", []))
     for p in real_positions:
         ticker = p.get("ticker")
+        if ticker and ticker in _SWEEP_OWNED:
+            if ticker in state and state[ticker].get("manually_adopted"):
+                state.pop(ticker, None)
+            continue   # late-sweep's bet -- it manages its own stop/flip
         if ticker and ticker in state and (ticker in markets_paper.owned() or ticker in mk_scalp.owned() or ticker in bounce.owned() or ticker in pulse_v2.owned()):
             state.pop(ticker, None)   # the commodity/currency bot or live V2 owns this one -- Pulse lets it go
             continue
@@ -1104,6 +1118,14 @@ def adopt_manual_positions(client: KalshiClient, state: dict) -> None:
         position_fp = float(p.get("position_fp", p.get("position", 0)) or 0)
         if position_fp == 0:
             continue
+        if ticker.split("-")[0] in ("KXBTC15M", "KXETH15M", "KXSOL15M", "KXXRP15M"):
+            _fs = _FIRST_SEEN.setdefault(ticker, time.time())
+            if _placed_by_steady(client, ticker, SWEEP_ORDER_PREFIX):
+                _SWEEP_OWNED.add(ticker)
+                print(f"  {ticker}: placed by late-sweep -- not adopting it (late-sweep runs its own stop).")
+                continue
+            if time.time() - _fs < SWEEP_ADOPT_GRACE_SECONDS:
+                continue   # might be a late-sweep fill the order history hasn't shown yet -- look again shortly
         exposure = float(p.get("market_exposure_dollars", 0) or 0)
         count = abs(position_fp)
         if count == 0:
@@ -1200,7 +1222,7 @@ def adopt_manual_positions(client: KalshiClient, state: dict) -> None:
                 state[ticker]["flip_star"] = False
             elif _placed_by_steady(client, ticker, "pulse-surge-rise-"):
                 state[ticker]["rise"] = True   # 5 Nov: a Rise bet keeps its own exits after a restart
-        origin = ("MANUAL (no Pulse order in its history) -- 93%-of-cost stop" if is_manual else
+        origin = ("MANUAL (no Pulse order in its history) -- 85%-of-cost stop" if is_manual else
                   "bot-placed" if by_bot else "origin unknown -- normal stop")
         if is_manual:
             _MANUAL_SEEN.add(ticker)
@@ -1450,9 +1472,16 @@ def check_exits(client: KalshiClient, state: dict, excluded_tickers: set) -> lis
                                                       f"${_mcost:.2f} -- cashing in)")
                     elif _hv <= position["entry_price"] * MANUAL_STOP_PCT + 1e-9:
                         # 3 Nov 12:06 CT (Matt): manual bets have ONE stop -- 75% of what was paid (no 90% / 12c / 20c).
-                        decision = ExitDecision(True, f"manual_stop (held side {_hv*100:.0f}c <= {MANUAL_STOP_PCT*100:.0f}% of "
-                                                      f"{position['entry_price']*100:.0f}c -- selling)")
+                        # 1 Dec 21:00 CT (Matt): ...and it must stay under for MANUAL_STOP_HOLD_SECONDS (ignore spikes).
+                        _ms = position.setdefault("mstop_since", time.time())
+                        if time.time() - _ms >= MANUAL_STOP_HOLD_SECONDS:
+                            decision = ExitDecision(True, f"manual_stop (held side {_hv*100:.0f}c <= {MANUAL_STOP_PCT*100:.0f}% of "
+                                                          f"{position['entry_price']*100:.0f}c for {time.time()-_ms:.0f}s -- selling)")
+                        else:
+                            decision = ExitDecision(False, "")
                     else:
+                        if position.pop("mstop_since", None):
+                            print(f"{ticker}: manual bet back above its stop -- holding.")
                         decision = ExitDecision(False, "")
                 elif _hv <= position["entry_price"] * STOP_FRACTION_OF_ENTRY + 1e-9 and _price_stop_confirmed(ticker, position):
                     # 25 Oct 13:27 CT (Matthew): at/under 75c -> sell INSTANTLY, any time in the round.
