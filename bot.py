@@ -382,7 +382,7 @@ STEADY_TAKE_PROFIT_PRICE = 0.99   # 2 Nov 15:29 CT (Matt): Steady bets cash in o
 STEADY_MAX_LOSS_DOLLARS = 1.00   # 2 Nov 18:46 CT (Matt): a Steady bet is sold the moment it is down $1.00 (replaces the $2.50 floor)
 MANUAL_MOMENTUM_EXIT = 0.245        # 3 Nov 12:07 CT (Matt): manual bets sell when the momentum meter drops under 25 our way
 MANUAL_TAKE_PROFIT_PCT = 0.33   # 3 Nov 18:59 CT (Matt): manual bets cash out once up 33% of what was paid (after fee, at the sell price) -- e.g. $15 -> $20
-MANUAL_STOP_PCT = 0.85   # 1 Dec 22:46 CT (Matt): manual bets sell once their side is at/under 85% of what was paid (was 93%)
+MANUAL_STOP_PCT = float(os.getenv("MANUAL_STOP_PCT", "0.80"))   # 2 Dec 14:06 CT (Matt): manual bets sell at/under 80% of what was paid (was 85%); change in Railway, no upload needed
 MANUAL_STOP_HOLD_SECONDS = float(os.getenv("MANUAL_STOP_HOLD_SECONDS", "10"))   # 1 Dec 21:00 CT (Matt): the dip must last this long before the manual stop sells
 # 1 Dec 21:00 CT (Matt: "figure out how the losses happened"). Pulse adopted late-sweep's bets as MANUAL and sold them with
 # the 93% stop at the same moment late-sweep's own stop sold them -> the double sell opened the OPPOSITE side, which Pulse
@@ -1222,7 +1222,7 @@ def adopt_manual_positions(client: KalshiClient, state: dict) -> None:
                 state[ticker]["flip_star"] = False
             elif _placed_by_steady(client, ticker, "pulse-surge-rise-"):
                 state[ticker]["rise"] = True   # 5 Nov: a Rise bet keeps its own exits after a restart
-        origin = ("MANUAL (no Pulse order in its history) -- 85%-of-cost stop" if is_manual else
+        origin = (f"MANUAL (no Pulse order in its history) -- {MANUAL_STOP_PCT*100:.0f}%-of-cost stop" if is_manual else
                   "bot-placed" if by_bot else "origin unknown -- normal stop")
         if is_manual:
             _MANUAL_SEEN.add(ticker)
