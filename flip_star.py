@@ -20,7 +20,7 @@ import uuid
 
 import requests
 
-FLIP_ENABLED = True   # 23 Nov 15:53 CT (Matt): "turn on flip star"
+FLIP_ENABLED = os.getenv("FLIP_ENABLED", "0").lower() in ("1", "true", "yes")   # 2 Dec 00:08 CT (Matt): OFF -- no positive PnL (paper FLIP94 -$3.33 on 1 Dec). Set FLIP_ENABLED=1 in Railway to turn back on
 # 24 Oct 12:49 CT (per Matthew): never bid on these coins. Dropped from board() below, so neither flip-star nor the
 # RIDE paper trial (which reads flip_star.board()) can open anything on them. NEAR: -$16.20 crash_stop 24 Oct 17:43 UTC.
 FLIP_EXCLUDED_COINS = {"NEAR", "ETH"}   # 26 Oct 15:11 CT (per Matthew): ETH off temporarily after -$12.84   # 5 Nov 13:20 CT (Matt): back to the 29 Oct settings
@@ -206,7 +206,7 @@ FLIP_6040_HELD = 0.80             # 25 Oct 14:07 CT (per Matthew): instant sell 
 FLIP_CRASH_FRACTION = 0.87        # (was 0.50) instant sell when the position is worth 70% or less of what was paid
 # 24 Oct 13:53 CT (per Matthew): manually entered bets (bot.py "manually_adopted") also get an instant stop at 85% of what
 # was paid, all round long incl. the last 45s. The 75c line and 70% crash stops above still apply to them too.
-MANUAL_STOP_FRACTION = 0.85   # 1 Dec 22:46 CT (Matt): manual bets stop at 85% of cost (was 93%)
+MANUAL_STOP_FRACTION = 0.93   # 1 Dec 12:40 CT (Matt): manual bets stop at 93% of cost
 FLIP_PAUSED = False                # 3 Nov 14:19 CT (Matt): Flip Star back on, 4 shares per bet
 FLIP_HALTED = FLIP_PAUSED
 _halt_note_at = 0.0
