@@ -23,6 +23,7 @@ ENV (all optional except the key)
   MIN_PRICE                 default: 82   (cents)
   MAX_PRICE                 default: 99   (cents)
   STOP_LOSS_PCT             default: 8    (sell if bid drops 8% below what we paid; 0 = off)
+  STOP_HOLD_SEC             default: 10   (price must stay under the stop this many seconds before selling)
   LATE_WINDOW_SEC           default: 180
   CONTRACTS_PER_COIN        default: 2
   MAX_SPEND_PER_WINDOW      default: 400  (cents = $4.00 cap per 15-min window)
@@ -61,6 +62,7 @@ SERIES = [s.strip() for s in os.getenv("SWEEP_SERIES", "KXBTC15M,KXETH15M,KXSOL1
 MIN_PRICE = int(os.getenv("MIN_PRICE", "82"))
 MAX_PRICE = int(os.getenv("MAX_PRICE", "99"))
 STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "8"))   # sell if bid falls this % below what we paid (0 = off)
+STOP_HOLD_SEC = float(os.getenv("STOP_HOLD_SEC", "10"))   # price must STAY at/under the stop this long before selling (ignore spikes)
 LATE_WINDOW_SEC = int(os.getenv("LATE_WINDOW_SEC", "180"))
 CONTRACTS_PER_COIN = int(os.getenv("CONTRACTS_PER_COIN", "2"))
 MAX_SPEND_PER_WINDOW = int(os.getenv("MAX_SPEND_PER_WINDOW", "400"))
@@ -220,6 +222,19 @@ def _v2_order(ticker, action, side, price, count):
     if DRY_RUN:
         log(f"DRY RUN would {action.upper()} {count}x {ticker} {side.upper()} @ {price}c")
         return count
+    if action == "sell":
+        # 1 Dec 21:00 CT: never sell more than we really hold. A "sell" of shares we don't have OPENS the other side
+        # (8:27 pm ETH: Pulse and late-sweep both sold the same 4 YES -> 4 NO got bought by accident).
+        held = held_contracts(ticker, side)
+        if held is None:
+            log(f"{ticker}: couldn't read the position -- not selling blind, will retry")
+            return 0
+        if held <= 0:
+            log(f"{ticker}: no {side.upper()} left to sell (already closed elsewhere) -- marking done")
+            return count
+        if held < float(count):
+            count = held
+            body["count"] = str(count)
     resp = api("POST", "/portfolio/events/orders", body=body)
     o = resp.get("order", resp) or {}
     status = str(o.get("status", "")).lower()
@@ -235,6 +250,26 @@ def _v2_order(ticker, action, side, price, count):
     log(f"{action.upper()} {ticker} {side.upper()} {count}x @ {price}c (v2 {v2_side} @ {yes_price}c) "
         f"-> status={status or '?'} filled={filled:g}")
     return filled
+
+
+def held_contracts(ticker, side):
+    """How many contracts of `side` we really hold right now (None if the lookup failed)."""
+    try:
+        d = api("GET", "/portfolio/positions", params={"ticker": ticker})
+    except Exception as e:
+        log(f"{ticker}: position lookup failed {e}")
+        return None
+    for p in d.get("market_positions", d.get("positions", [])) or []:
+        if p.get("ticker") != ticker:
+            continue
+        try:
+            fp = float(p.get("position_fp", p.get("position", 0)) or 0)
+        except (TypeError, ValueError):
+            return None
+        if side == "yes":
+            return max(fp, 0.0)
+        return max(-fp, 0.0)
+    return 0.0
 
 
 def place_buy(ticker, side, price, count):
@@ -264,6 +299,14 @@ def manage_stops(snaps, state):
         if not bid:
             continue
         stop_at = int(e["price"] * (1 - STOP_LOSS_PCT / 100))
+        if bid > stop_at:
+            if e.pop("below_since", None):
+                log(f"{t}: back above stop ({bid}c > {stop_at}c) -- holding")
+                changed = True
+            continue
+        since = e.setdefault("below_since", time.time())
+        if time.time() - since < STOP_HOLD_SEC:
+            continue   # dipped under the stop -- wait to see if it holds
         if bid <= stop_at:
             try:
                 got = place_sell(t, e["side"], bid, e["count"])
@@ -300,6 +343,9 @@ def manage_reversals(snaps, state):
         r = rev.get(t)
         held = state.get("entries", {}).get(t)
 
+        if held and not held.get("stopped") and REVERSAL_ANY is False:
+            continue   # 1 Dec 21:00 CT: on Kalshi YES + NO in one market cancel out, so a flip while still holding just
+                       # closes the bet early. Only flip AFTER the stop has sold (then it's a real new bet on the turn).
         if r is None:
             side, ask = favored(m)
             if side is None:
