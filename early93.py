@@ -3,6 +3,7 @@ EARLY93 / "Early settle" (11 Nov 01:56 CT, Matt: top-3 strategy, 2 shares) -- fr
 the board's pick bought at 93-98c with 7:00-4:00 left and held to the end won 97% of 179 test rounds (+$15.30 at 5 shares
 over four sessions). Exit: NONE -- held to the end. One bet per round (the round is then skipped by EARLY93/LATE60).
 """
+import os
 import time
 import uuid
 
@@ -10,8 +11,8 @@ import flip_star
 import strategy_guard
 import kalshi_ws
 
-EARLY93_ENABLED = False   # 18 Nov 05:40 CT: Matt's rule "turn off all strategies without positive pnl" -- 4:41am CT round: 5 coins bought NO at 96-98c with 7 min left, a market-wide rally reversed 3 (SOL/HYPE/DOGE, -$1.88; the 55% stops were right, all 3 lost); Early settle now -$1.66 since 17 Nov 01:56Z
-EARLY93_SHARES = 1   # 16 Nov 20:00 CT (Matt: 'adjust shares and stop losses to make them more profitable'): account is $1.87 -- 1 share fits; bigger orders just fail (was 4)  # 13 Nov 15:27 CT (Matt): crypto strategies at 4 shares
+EARLY93_ENABLED = os.getenv("EARLY_ENABLED", "1").lower() in ("1", "true", "yes")   # 3 Dec 17:08 CT (Matt): back ON -- paper EARLY96 (96-98c, 7:00-4:00 left) positive 3 days running (+$5.66 Dec 2-3). Set EARLY_ENABLED=0 in Railway to turn off.  # was: 18 Nov 05:40 CT: Matt's rule "turn off all strategies without positive pnl" -- 4:41am CT round: 5 coins bought NO at 96-98c with 7 min left, a market-wide rally reversed 3 (SOL/HYPE/DOGE, -$1.88; the 55% stops were right, all 3 lost); Early settle now -$1.66 since 17 Nov 01:56Z
+EARLY93_SHARES = int(os.getenv("EARLY_SHARES", "1"))   # 3 Dec 17:08 CT (Matt): 1 share, fixed (not sized from balance); set EARLY_SHARES in Railway  # was: 16 Nov 20:00 CT (Matt: 'adjust shares and stop losses to make them more profitable'): account is $1.87 -- 1 share fits; bigger orders just fail (was 4)  # 13 Nov 15:27 CT (Matt): crypto strategies at 4 shares
 EARLY93_DOLLARS = 0   # 10 Nov 18:02 CT (Matt): whole shares again (was about 11c per bet)
 EARLY93_MAX_SECONDS_LEFT = 420
 EARLY93_MIN_SECONDS_LEFT = 240
@@ -116,7 +117,7 @@ def run(client, state: dict, excluded_tickers: set, state_lock, dry_run: bool, e
             continue
         _done[ticker] = now
         strategy_guard.note_entry(ticker)
-        qty = max(0.01, int(EARLY93_DOLLARS / limit * 100) / 100) if EARLY93_DOLLARS else float(strategy_guard.bet_shares(limit, EARLY93_SHARES))
+        qty = max(0.01, int(EARLY93_DOLLARS / limit * 100) / 100) if EARLY93_DOLLARS else float(EARLY93_SHARES)
         print(f"[EARLY93] ENTRY {ticker} ({n.get('coin')}): board pick {side_name.upper()} ({(n.get('p') or 0)*100:.0f}%), "
               f"{int(tl)}s left -- {'DRY-RUN ' if dry_run else ''}buying {qty:.2f} share up to ${limit:.2f} "
               f"(about ${qty*limit:.2f})")
