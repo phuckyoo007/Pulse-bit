@@ -356,7 +356,7 @@ def _stop_frac(position):
     return HOLD_STOP_FRACTION
 
 
-HOLD_STOP_FRACTION = 0.55   # 16 Nov 20:00 CT: 76% -> 55%. 'Did the sell help' log, 16 Nov: stops sold at 55-84c cost $10.39 (the favourite came back and won), saved $5.07 (was 0.76)  # 16 Nov 11:30 CT (Matt): 76% stop for ALL strategies (was 40%)
+HOLD_STOP_FRACTION = float(os.getenv("HOLD_STOP_FRACTION", "0.60"))   # 5 Dec 20:21 CT (Matt): instant 60%-of-cost stop (paid 10c -> sell at 6c); change in Railway. Was 0.55  # 16 Nov 20:00 CT: 76% -> 55%. 'Did the sell help' log, 16 Nov: stops sold at 55-84c cost $10.39 (the favourite came back and won), saved $5.07 (was 0.76)  # 16 Nov 11:30 CT (Matt): 76% stop for ALL strategies (was 40%)
 BASE_PULSE_ENTRIES = False   # 11 Nov 00:00 CT (Matt): the original Pulse model entries are off
 STOP_FRACTION_OF_ENTRY = 0.55   # 16 Nov 20:00 CT: matches the 55% stop (was 0.78)  # 10 Nov 23:27 CT (Matt): firm instant stop at 78% of entry (a 22% loss); was 86%
 LAST_WINDOW_STOP_HELD = 0.80   # 26 Oct 15:09 CT: 80c in the last 45s too (ETH NO sat at 71c for 12s under the old 70c line, then fell to 13c: -$12.84)
