@@ -382,6 +382,7 @@ STEADY_TAKE_PROFIT_PRICE = 0.99   # 2 Nov 15:29 CT (Matt): Steady bets cash in o
 STEADY_MAX_LOSS_DOLLARS = 1.00   # 2 Nov 18:46 CT (Matt): a Steady bet is sold the moment it is down $1.00 (replaces the $2.50 floor)
 MANUAL_MOMENTUM_EXIT = 0.245        # 3 Nov 12:07 CT (Matt): manual bets sell when the momentum meter drops under 25 our way
 MANUAL_TAKE_PROFIT_PCT = float(os.getenv("MANUAL_TAKE_PROFIT_PCT", "0.50"))   # 11 Dec 23:33 CT (Matt): cash out once up 50% net of what was paid (paid $1.00 -> sell at $1.50); change in Railway. Was 0.33  # 3 Nov 18:59 CT (Matt): manual bets cash out once up 33% of what was paid (after fee, at the sell price) -- e.g. $15 -> $20
+MANUAL_TAKE_PROFIT_DOLLARS = float(os.getenv("MANUAL_TAKE_PROFIT_DOLLARS", "0.50"))   # 12 Dec 02:09 CT (Matt): cash out a manual bet once it would net +$0.50 if sold now (after fees). 0 = use the % rule instead
 MANUAL_STOP_PCT = float(os.getenv("MANUAL_STOP_PCT", "0.60"))   # 2 Dec 14:06 CT (Matt): manual bets sell at/under 80% of what was paid (was 85%); change in Railway, no upload needed
 MANUAL_STOP_HOLD_SECONDS = float(os.getenv("MANUAL_STOP_HOLD_SECONDS", "0"))   # 1 Dec 21:00 CT (Matt): the dip must last this long before the manual stop sells
 # 1 Dec 21:00 CT (Matt: "figure out how the losses happened"). Pulse adopted late-sweep's bets as MANUAL and sold them with
@@ -1466,7 +1467,7 @@ def check_exits(client: KalshiClient, state: dict, excluded_tickers: set) -> lis
                     _drop = position["entry_price"] - _hv
                     _mgain = _net_if_sold_now(position, market)
                     _mcost = position["entry_price"] * float(position.get("count", 0))
-                    if _mgain is not None and _mcost > 0 and _mgain >= _mcost * MANUAL_TAKE_PROFIT_PCT - 1e-9:
+                    if _mgain is not None and _mcost > 0 and _mgain >= (MANUAL_TAKE_PROFIT_DOLLARS if MANUAL_TAKE_PROFIT_DOLLARS > 0 else _mcost * MANUAL_TAKE_PROFIT_PCT) - 1e-9:
                         # 3 Nov 18:56 CT (Matt): manual bets cash out once they'd net +50% of what was paid if sold now.
                         decision = ExitDecision(True, f"manual_take_profit (net +${_mgain:.2f} = {_mgain/_mcost*100:.0f}% of "
                                                       f"${_mcost:.2f} -- cashing in)")
