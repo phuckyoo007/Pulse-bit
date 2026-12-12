@@ -17,7 +17,8 @@ RUN
 
 ENV (all optional except the key)
   KALSHI_API_KEY_ID         your key id (same one Pulse uses)
-  KALSHI_PRIVATE_KEY_PATH   default: kalshi_private_key.pem
+  KALSHI_PRIVATE_KEY        the private key text (preferred; Railway variable)
+  KALSHI_PRIVATE_KEY_PATH   default: kalshi_private_key.pem (only used if KALSHI_PRIVATE_KEY is empty)
   KALSHI_BASE_URL           default: https://api.elections.kalshi.com/trade-api/v2
   SWEEP_SERIES              default: KXBTC15M,KXETH15M,KXSOL15M,KXXRP15M
   MIN_PRICE                 default: 82   (cents)
@@ -85,6 +86,11 @@ def log(msg):
 
 # ---------------- auth ----------------
 def _load_key():
+    # 11 Dec (Matt): prefer the KALSHI_PRIVATE_KEY Railway variable (same as Pulse) so no key file has to live in the repo.
+    pem = os.getenv("KALSHI_PRIVATE_KEY", "").strip().strip('"').strip("'")
+    if pem:
+        pem = pem.replace("\\n", "\n")
+        return serialization.load_pem_private_key(pem.encode(), password=None)
     with open(KEY_PATH, "rb") as f:
         return serialization.load_pem_private_key(f.read(), password=None)
 
