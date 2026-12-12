@@ -381,9 +381,9 @@ CRASH_CONFIRM_SECONDS = 0   # 7 Nov 18:50 CT (Matt): no waits -- fast market
 STEADY_TAKE_PROFIT_PRICE = 0.99   # 2 Nov 15:29 CT (Matt): Steady bets cash in once their side reaches 99c
 STEADY_MAX_LOSS_DOLLARS = 1.00   # 2 Nov 18:46 CT (Matt): a Steady bet is sold the moment it is down $1.00 (replaces the $2.50 floor)
 MANUAL_MOMENTUM_EXIT = 0.245        # 3 Nov 12:07 CT (Matt): manual bets sell when the momentum meter drops under 25 our way
-MANUAL_TAKE_PROFIT_PCT = 0.33   # 3 Nov 18:59 CT (Matt): manual bets cash out once up 33% of what was paid (after fee, at the sell price) -- e.g. $15 -> $20
-MANUAL_STOP_PCT = float(os.getenv("MANUAL_STOP_PCT", "0.80"))   # 2 Dec 14:06 CT (Matt): manual bets sell at/under 80% of what was paid (was 85%); change in Railway, no upload needed
-MANUAL_STOP_HOLD_SECONDS = float(os.getenv("MANUAL_STOP_HOLD_SECONDS", "10"))   # 1 Dec 21:00 CT (Matt): the dip must last this long before the manual stop sells
+MANUAL_TAKE_PROFIT_PCT = float(os.getenv("MANUAL_TAKE_PROFIT_PCT", "0.50"))   # 11 Dec 23:33 CT (Matt): cash out once up 50% net of what was paid (paid $1.00 -> sell at $1.50); change in Railway. Was 0.33  # 3 Nov 18:59 CT (Matt): manual bets cash out once up 33% of what was paid (after fee, at the sell price) -- e.g. $15 -> $20
+MANUAL_STOP_PCT = float(os.getenv("MANUAL_STOP_PCT", "0.60"))   # 2 Dec 14:06 CT (Matt): manual bets sell at/under 80% of what was paid (was 85%); change in Railway, no upload needed
+MANUAL_STOP_HOLD_SECONDS = float(os.getenv("MANUAL_STOP_HOLD_SECONDS", "0"))   # 1 Dec 21:00 CT (Matt): the dip must last this long before the manual stop sells
 # 1 Dec 21:00 CT (Matt: "figure out how the losses happened"). Pulse adopted late-sweep's bets as MANUAL and sold them with
 # the 93% stop at the same moment late-sweep's own stop sold them -> the double sell opened the OPPOSITE side, which Pulse
 # then stopped out again (ETH 8:27 pm: -$0.26, -$0.24, -$0.32). Anything late-sweep placed (client ids "sweep-") is its own.
